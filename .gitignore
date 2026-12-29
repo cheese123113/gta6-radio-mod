@@ -1,0 +1,7 @@
+target/
+target-share/
+older-builds/
+*.bak
+radio.log
+radio-settings.txt
+__pycache__/
