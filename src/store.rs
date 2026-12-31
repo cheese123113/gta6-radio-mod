@@ -13,6 +13,8 @@ pub struct Saved {
     /// closes by itself: 0 after 20 s, 1 after a minute, 2 never
     pub close: u8,
     pub key_labels: bool,
+    /// Spotify was on the radio (PengVIn version only)
+    pub spotify: bool,
     pub favourites: Vec<String>,
     /// newest first
     pub recent: Vec<String>,
@@ -20,7 +22,7 @@ pub struct Saved {
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { popups: true, right_side: false, size: 1, close: 0, key_labels: true, favourites: Vec::new(), recent: Vec::new() }
+        Saved { popups: true, right_side: false, size: 1, close: 0, key_labels: true, spotify: false, favourites: Vec::new(), recent: Vec::new() }
     }
 }
 
@@ -36,6 +38,7 @@ pub fn read(text: &str) -> Saved {
             "size" => s.size = small(2).unwrap_or(s.size),
             "close" => s.close = small(2).unwrap_or(s.close),
             "key_labels" => s.key_labels = v == "1",
+            "spotify" => s.spotify = v == "1",
             "favourite" if !v.is_empty() => s.favourites.push(v.into()),
             "recent" if !v.is_empty() => s.recent.push(v.into()),
             _ => {}
@@ -47,6 +50,9 @@ pub fn read(text: &str) -> Saved {
 pub fn write(s: &Saved) -> String {
     let b = u8::from;
     let mut t = format!("popups={}\nright_side={}\nsize={}\nclose={}\nkey_labels={}\n", b(s.popups), b(s.right_side), s.size, s.close, b(s.key_labels));
+    if s.spotify {
+        t.push_str("spotify=1\n");
+    }
     for f in &s.favourites {
         t.push_str(&format!("favourite={f}\n"));
     }

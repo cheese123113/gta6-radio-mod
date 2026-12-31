@@ -1,67 +1,99 @@
-// Keeps the menu's keys away from the game while the menu is open.
+// Keeps the keyboard and mouse away from the game while the menu is open.
 //
 // The launcher turns keyboard keys into controller buttons (the arrow keys are the D-pad, and D-pad up
 // opens the phone), reading them with GetAsyncKeyState: Larp More Better in larp_runtime.dll, Suspect in
-// suspect_native.dll, VODKA in its main program. So while the menu is open this answers "not held" there for the menu's keys (and, while
-// typing a search, for every keyboard key), by pointing the GetAsyncKeyState entry of that module's import
-// table at `fake`. The mod's own key reading (keys.rs) calls Windows directly and still sees every key.
+// suspect_native.dll, VODKA in its main program. So while the menu is open this answers "not held" there for
+// every key and mouse button, by pointing the GetAsyncKeyState entry of that module's import table at `fake`.
+// The mod's own key reading (keyboard.rs) calls Windows directly and still sees every key.
 //
-// A key that was held when the menu closed stays hidden until it is let go, so closing the menu with
-// the left arrow does not also press D-pad left. If the menu code stops running (a game pause, a
-// crash in the mod) the keys go back to the game after half a second.
+// Suspect also counts key presses from its window's messages; those are watched too, and the mouse wheel
+// comes from there.
+//
+// A key that was held when the menu closed stays hidden until it is let go, so closing the menu with Esc does
+// not also pause the game. If the menu code stops running (a game pause, a crash in the mod) everything goes
+// back to the game after half a second.
 
-use crate::keys;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use crate::{keyboard, keys};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, MSG, SetWindowsHookExW, WH_GETMESSAGE, WM_KEYDOWN, WM_NULL, WM_SYSKEYDOWN,
-};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, MSG, PM_REMOVE, SetWindowsHookExW, WH_GETMESSAGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN,
+};
 
-/// GetTickCount64 of the last time the menu code ran.
-static FRESH: AtomicU64 = AtomicU64::new(0);
 /// What each patched module called before (Windows, or another mod's hook).
 static REAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-/// Keys hidden while they were held: kept hidden until let go.
-static STICKY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-type KeyState = extern "system" fn(i32) -> i16;
+/// One bit per key.
+struct Keys([AtomicU64; 4]);
 
-/// Called by the menu code every time it runs: 0 closed, 1 open, 2 typing.
-pub fn set(mode: u8) {
-    FRESH.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
-    keys::MODE.store(mode, Ordering::SeqCst);
-    if mode != 0 && SUSPECT.load(Ordering::Relaxed) {
-        watch_messages();
+impl Keys {
+    const fn new() -> Keys {
+        Keys([const { AtomicU64::new(0) }; 4])
+    }
+    fn has(&self, k: usize) -> bool {
+        self.0[k / 64].load(Ordering::Relaxed) & 1 << (k % 64) != 0
+    }
+    fn add(&self, k: usize) {
+        self.0[k / 64].fetch_or(1 << (k % 64), Ordering::Relaxed);
+    }
+    fn remove(&self, k: usize) {
+        self.0[k / 64].fetch_and(!(1 << (k % 64)), Ordering::Relaxed);
     }
 }
 
-/// Running in Suspect, which also counts key presses from its window's messages.
-static SUSPECT: AtomicBool = AtomicBool::new(false);
-/// 0 not tried yet, 1 in place, 2 refused.
-static MESSAGES: AtomicU8 = AtomicU8::new(0);
+/// Keys hidden while they were held: kept hidden until let go. In the key states, and in the messages.
+static STICKY: Keys = Keys::new();
+static STICKY_MESSAGES: Keys = Keys::new();
 
-/// Whether a key-down message is one of the menu's.
-pub fn hides_message(message: u32, vk: usize, mode: u8) -> bool {
-    matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) && mode != 0 && (mode == 2 || keys::meaning(vk, mode).is_some())
+type KeyState = extern "system" fn(i32) -> i16;
+
+/// Insert and F4 open VISE's menu, and Alt+F4 closes the game: never hidden.
+const NOT_OURS: [usize; 2] = [0x2d, 0x73];
+
+/// Whether a message is kept from the game. Letting go always passes, so that nothing stays held.
+pub fn hides_message(message: u32, key: usize, open: bool) -> bool {
+    match message {
+        WM_KEYDOWN | WM_SYSKEYDOWN if NOT_OURS.contains(&key) => false,
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if open {
+                STICKY_MESSAGES.add(key);
+            }
+            // a key held since the menu closed goes on sending
+            open || STICKY_MESSAGES.has(key)
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            STICKY_MESSAGES.remove(key);
+            false
+        }
+        WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => open,
+        _ => false,
+    }
 }
 
-/// Runs on the game window's thread for each message it takes: the menu's key presses become nothing.
+/// Runs on the game window's thread for each message it takes.
 unsafe extern "system" fn message(code: i32, removed: WPARAM, at: LPARAM) -> LRESULT {
     if code >= 0 && at != 0 {
         let m = unsafe { &mut *(at as *mut MSG) };
-        if hides_message(m.message, m.wParam & 0xff, mode_now()) {
+        if hides_message(m.message, m.wParam & 0xff, keys::mode_now() != 0) {
+            // not when it is only looked at: it comes again
+            if m.message == WM_MOUSEWHEEL && removed == PM_REMOVE as usize {
+                keys::on_mouse(i32::from((m.wParam >> 16) as i16));
+            }
             m.message = WM_NULL;
         }
     }
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, removed, at) }
 }
 
+/// 0 not tried yet, 1 in place, 2 refused.
+static MESSAGES: AtomicU8 = AtomicU8::new(0);
+
 /// Once, at the first opening: then the window in front is the game's.
-fn watch_messages() {
+pub fn watch_messages() {
     if MESSAGES.load(Ordering::Relaxed) != 0 {
         return;
     }
@@ -72,49 +104,30 @@ fn watch_messages() {
     }
     let hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(message), std::ptr::null_mut(), thread) };
     MESSAGES.store(if hook.is_null() { 2 } else { 1 }, Ordering::Relaxed);
-    crate::log(if hook.is_null() { "keys: could not watch the window's messages; quick presses may reach the game" } else { "keys: the window's key messages are watched too" });
-}
-
-/// 0 closed, 1 open, 2 typing; also 0 when the menu code has not run for half a second (a paused game).
-pub fn mode_now() -> u8 {
-    let m = keys::MODE.load(Ordering::Relaxed);
-    if m != 0 && unsafe { GetTickCount64() }.saturating_sub(FRESH.load(Ordering::Relaxed)) > 500 {
-        return 0;
-    }
-    m
+    crate::log(if hook.is_null() { "keys: could not watch the window's messages; quick presses may reach the game, and no mouse wheel" } else { "keys: the window's messages are watched too" });
 }
 
 /// `state` is what Windows says; the answer is what the launcher gets to see.
-pub fn answer(vk: i32, state: i16, mode: u8) -> i16 {
+pub fn answer(vk: i32, state: i16, open: bool) -> i16 {
     let v = (vk & 0xff) as usize;
-    // mouse buttons always go through
-    if v < 0x08 {
-        return state;
-    }
-    let (word, bit) = (v / 64, 1u64 << (v % 64));
-    let hide = match mode {
-        0 => false,
-        2 => true,
-        _ => keys::meaning(v, mode).is_some(),
-    };
-    if hide {
+    if open {
         if state < 0 {
-            STICKY[word].fetch_or(bit, Ordering::Relaxed);
+            STICKY.add(v);
         }
         return 0;
     }
-    if STICKY[word].load(Ordering::Relaxed) & bit != 0 {
+    if STICKY.has(v) {
         if state < 0 {
             return 0;
         }
-        STICKY[word].fetch_and(!bit, Ordering::Relaxed);
+        STICKY.remove(v);
     }
     state
 }
 
 extern "system" fn fake<const N: usize>(vk: i32) -> i16 {
     let real: KeyState = unsafe { std::mem::transmute(REAL[N].load(Ordering::Relaxed)) };
-    answer(vk, real(vk), mode_now())
+    answer(vk, real(vk), keys::mode_now() != 0)
 }
 
 fn rd<T: Copy>(at: u64) -> Option<T> {
@@ -184,19 +197,16 @@ fn patch(slot: u64, n: usize) -> bool {
     true
 }
 
-/// Hooks key reading in the main program and in Larp More Better's runtime. Returns what it did, for the log.
+/// Sets the menu's key and hooks the launcher's key reading. Returns what it did, for the log.
 pub fn install() -> String {
-    let Some(w) = windows_fn() else { return "no GetAsyncKeyState in user32; menu keys still reach the game".into() };
     let suspect = unsafe { GetModuleHandleW(windows_sys::w!("suspect_native.dll")) } as u64;
-    if suspect != 0 {
-        SUSPECT.store(true, Ordering::SeqCst);
-        keys::use_suspects_key();
-    }
+    keys::TOGGLE.store(if suspect != 0 { keyboard::U } else { keyboard::F3 }, Ordering::SeqCst);
+    let Some(w) = windows_fn() else { return "no GetAsyncKeyState in user32; the launcher still sees the keys".into() };
     let modules = [("main program", unsafe { GetModuleHandleW(std::ptr::null()) } as u64), ("larp_runtime.dll", unsafe { GetModuleHandleW(windows_sys::w!("larp_runtime.dll")) } as u64), ("suspect_native.dll", suspect)];
     let done: Vec<&str> = modules.iter().enumerate().filter(|(n, m)| m.1 != 0 && import_slot(m.1, w).is_some_and(|slot| patch(slot, *n))).map(|(_, m)| m.0).collect();
     if done.is_empty() {
-        "nothing here reads keys the known way; menu keys still reach the game".into()
+        format!("no launcher here that reads keys the known way; {} opens the menu", keyboard::toggle_name())
     } else {
-        format!("hiding the menu's keys from the game while it is open ({}); {} opens it", done.join(", "), keys::toggle_name())
+        format!("hidden from the launcher while the menu is open ({}); {} opens it", done.join(", "), keyboard::toggle_name())
     }
 }

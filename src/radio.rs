@@ -1,9 +1,12 @@
 // The radio menu: every song in the game sorted into stations, favourites, a queue, recently played songs,
 // a search and a few settings. Works with a car radio and with earbuds/headphones on foot.
 //
-// Keys (keys.rs): F3 (U in Suspect) opens and closes. Up/down (held = faster) and Page Up/Down move, right or Enter opens
-// or plays, left goes back, Tab searches, Esc closes. F favourite, Q queue, N next, B back, R repeat,
-// X shuffle, comma / full stop jump 10 s. While the menu is open its keys are kept from the game (swallow.rs).
+// This is the Windows version, the same menu as ../pengvin/src/radio.rs without its Spotify part. A change to the
+// menu itself belongs in both.
+//
+// Keys (../pengvin/src/keys.rs): U or F3 opens and closes; on a pad R1/RB and D-pad down. Up/down (held = faster) and Page
+// Up/Down move, Enter opens or plays, left goes back, Tab searches, Esc closes. F favourite, Q queue, N next, B back,
+// R repeat, X shuffle, comma / full stop jump 10 s. While the menu is open the game gets no input.
 //
 // How a song is started (game build 1.0.2.1, worked out from the game code):
 // - a station's settings (+0x360) list its track lists (count +0x3c, 12-byte entries from +0x40);
@@ -21,9 +24,8 @@ use crate::keys::{self, Key};
 use crate::overlay::VIEW;
 use crate::player::{Deck, Event, Heard, Player};
 use crate::store::{self, Saved};
-use crate::swallow;
-use crate::ui::{Lead, Now, Row, View};
-use crate::{game_base, joaat, log, native, read, read_bytes};
+use crate::ui::{self, Lead, Now, Row, View};
+use crate::{call, game_base, joaat, log, native, pad, read_bytes, read_u32, read_u64, swallow, write_u32};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -80,7 +82,8 @@ pub fn check_game() -> &'static str {
     if ok { "songs start directly" } else { "the game's song code looks different: starting songs by skipping" }
 }
 
-/// What the D-pad does in the game, blocked while the menu is open.
+/// What the D-pad does in the game, switched off by script command while the menu is open: pad.rs hides the
+/// whole pad, and this is for a port that does not read it there.
 const BLOCK: [&str; 27] = [
     "input_veh_headlight",
     "input_veh_indicator_right",
@@ -111,7 +114,7 @@ const BLOCK: [&str; 27] = [
     "input_veh_move_down_only",
 ];
 
-/// The menu is open: lib.rs's control filters ask `blocks` about each control.
+/// The menu is open: lib.rs answers "not pressed" to the scripts.
 pub static BLOCKING: AtomicBool = AtomicBool::new(false);
 static BLOCKED: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
 
@@ -123,29 +126,23 @@ fn blocked() -> &'static [u32] {
     })
 }
 
-pub fn blocks(hash: u32) -> bool {
-    blocked().binary_search(&hash).is_ok()
-}
-
 // ---- reading the game's radio ----
 
 fn resolve_ref(r: u32) -> (u64, u32) {
     if r & 0xff00_0000 != 0 || r < 0x1000 {
         return (0, 0);
     }
-    let f: extern "system" fn(u32, *mut u32, u32) -> u64 = unsafe { std::mem::transmute(game_base() + RESOLVE_REF) };
     let mut ty = 0u32;
-    let o = f(r, &mut ty, 0xffff_ffff);
+    let o = call(RESOLVE_REF, &[u64::from(r), &raw mut ty as u64, 0xffff_ffff]).unwrap_or(0);
     (o, ty)
 }
 
 fn station_obj(hash: u32) -> u64 {
-    let mgr = read::<u64>(game_base() + RADIO_MGR).unwrap_or(0);
+    let mgr = read_u64(game_base() + RADIO_MGR).unwrap_or(0);
     if mgr == 0 || hash == 0 {
         return 0;
     }
-    let f: extern "system" fn(u64, u32) -> u64 = unsafe { std::mem::transmute(game_base() + FIND_STATION) };
-    f(mgr, hash)
+    call(FIND_STATION, &[mgr, u64::from(hash)]).unwrap_or(0)
 }
 
 /// "BLOW_THE_HOUSE_DOWN" -> "Blow The House Down"
@@ -158,7 +155,7 @@ fn pretty(raw: &str) -> String {
 }
 
 fn song_name(song: u64) -> Option<String> {
-    let (o, t) = resolve_ref(read::<u32>(song + 0x10)?);
+    let (o, t) = resolve_ref(read_u32(song + 0x10)?);
     if o == 0 || t != T_NAME {
         return None;
     }
@@ -171,14 +168,14 @@ fn song_name(song: u64) -> Option<String> {
 /// The named songs in a station's track lists: (song id, name).
 fn station_songs(hash: u32) -> Vec<(u32, String)> {
     let so = station_obj(hash);
-    let cfg = if so == 0 { 0 } else { read::<u64>(so + STATION_CFG).unwrap_or(0) };
+    let cfg = if so == 0 { 0 } else { read_u64(so + STATION_CFG).unwrap_or(0) };
     if cfg == 0 {
         return Vec::new();
     }
-    let count = read::<u32>(cfg + 0x3c).unwrap_or(0).min(400);
+    let count = read_u32(cfg + 0x3c).unwrap_or(0).min(400);
     let mut out = Vec::new();
     for k in 0..u64::from(count) {
-        let (list, t) = resolve_ref(read::<u32>(cfg + 0x40 + k * 12).unwrap_or(0));
+        let (list, t) = resolve_ref(read_u32(cfg + 0x40 + k * 12).unwrap_or(0));
         if list == 0 || t != T_TRACKLIST {
             continue;
         }
@@ -187,7 +184,7 @@ fn station_songs(hash: u32) -> Vec<(u32, String)> {
             let (song, t) = resolve_ref(u32::from_le_bytes(c.try_into().unwrap()));
             if song != 0
                 && t == T_SONG
-                && let (Some(id), Some(name)) = (read::<u32>(song + 8), song_name(song))
+                && let (Some(id), Some(name)) = (read_u32(song + 8), song_name(song))
             {
                 out.push((id, name));
             }
@@ -213,17 +210,16 @@ impl Deck for Game {
             return false;
         }
         let base = game_base();
-        let call = |f: u64, a: u64| {
-            let f: extern "system" fn(u64) = unsafe { std::mem::transmute(base + f) };
-            f(a);
-        };
-        call(LOCK, base + AUDIO_LOCK);
+        if call(LOCK, &[base + AUDIO_LOCK]).is_none() {
+            DIRECT.store(false, Ordering::Relaxed);
+            return false;
+        }
         let so = station_obj(station);
         if so != 0 {
-            unsafe { std::ptr::write_volatile((so + STATION_NEXT_SONG) as *mut u32, song) };
-            call(END_ALL, so);
+            write_u32(so + STATION_NEXT_SONG, song);
+            call(END_ALL, &[so]);
         }
-        call(UNLOCK, base + AUDIO_LOCK);
+        call(UNLOCK, &[base + AUDIO_LOCK]);
         log(&format!("  start {song:#010x} on station {station:#010x}{}", if so == 0 { ": station not found" } else { "" }));
         so != 0
     }
@@ -233,7 +229,7 @@ impl Deck for Game {
         if so == 0 {
             return false;
         }
-        unsafe { std::ptr::write_volatile((so + STATION_NEXT_SONG) as *mut u32, song) };
+        write_u32(so + STATION_NEXT_SONG, song);
         let len = number(TRACK_LENGTH, station);
         let ok = self.seek(station, (len - 0.4).max(0.0));
         log(&format!("  skip to the end of {:#010x} ({len:.0} s): {ok}", whole(CURRENT_TRACK_ID, station)));
@@ -258,14 +254,15 @@ pub enum Page {
     Search,
 }
 
+/// Opened again within this time, the menu is where it was.
+const REOPEN: Duration = Duration::from_secs(60);
 /// Rows above the stations on the first page.
-const TOP: usize = 3;
+pub const TOP: usize = 3;
 const SETTINGS: usize = 5;
 const PINK: u32 = 0xff5a8c;
 const BLUE: u32 = 0x5ac8fa;
 const AMBER: u32 = 0xffb454;
 const GREY: u32 = 0xa79fb8;
-
 /// Everything the menu knows; no game access, so the tests can press keys on it.
 pub struct Menu {
     pub cat: Catalog,
@@ -286,10 +283,31 @@ pub struct Menu {
     rolls: u64,
     save: bool,
     view: View,
-    rows_for: Option<(Option<usize>, u64)>,
+    rows_for: Option<(Option<usize>, u64, bool, bool)>,
     version: u64,
     /// the songs on the page shown now
     list: Vec<usize>,
+    /// used with the pad, not the keyboard
+    pub pad: bool,
+    /// and it is a PlayStation one, else its buttons are shown as Xbox's
+    pub playstation: bool,
+    /// the search page's letters for the pad: the one in the middle, and whether the D-pad turns them
+    pub letter: usize,
+    on_letters: bool,
+    closed: Option<Instant>,
+}
+
+fn xbox_sign(playstation: &'static str) -> &'static str {
+    match playstation {
+        "cross" => "xbox A",
+        "circle" => "xbox B",
+        "square" => "xbox X",
+        "triangle" => "xbox Y",
+        "R1" => "RB",
+        "R3" => "RS",
+        "pad" => "xbox view",
+        k => k,
+    }
 }
 
 fn song_count(n: usize) -> String {
@@ -318,6 +336,11 @@ impl Menu {
             rows_for: None,
             version: 0,
             list: Vec::new(),
+            pad: false,
+            playstation: false,
+            letter: 0,
+            on_letters: false,
+            closed: None,
         }
     }
 
@@ -401,7 +424,7 @@ impl Menu {
         self.show(Page::Home, at, false);
     }
 
-    /// Left arrow: back a page; false when already on the first one.
+    /// Back a page; false when already on the first one.
     fn back(&mut self) -> bool {
         let Some((p, s)) = self.trail.pop() else { return false };
         self.show(p, s, false);
@@ -411,7 +434,9 @@ impl Menu {
     pub fn set_open(&mut self, open: bool, now: Instant) {
         self.open = open;
         self.last_input = now;
-        if open {
+        if !open {
+            self.closed = Some(now);
+        } else if self.page == Page::Search || !self.closed.is_some_and(|t| now.saturating_duration_since(t) < REOPEN) {
             self.go_home();
         }
     }
@@ -430,9 +455,8 @@ impl Menu {
 
     fn play(&mut self, n: usize, deck: &mut dyn Deck) {
         let Some(h) = self.heard.filter(|h| h.station != 0) else { return };
-        let s = &self.cat.songs[n];
-        log(&format!("play '{}' {:#010x}", s.title, s.id));
-        let id = s.id;
+        log(&format!("play '{}' {:#010x}", self.cat.songs[n].title, self.cat.songs[n].id));
+        let id = self.cat.songs[n].id;
         self.player.repeat = false;
         self.player.play(&h, id, deck);
         self.bump();
@@ -598,24 +622,67 @@ impl Menu {
         self.bump();
     }
 
-    /// One key press while the menu is open. Returns why the menu closed, if it did.
-    pub fn press(&mut self, k: Key, deck: &mut dyn Deck) -> Option<&'static str> {
+    /// The pad's letters have the D-pad, on the search page.
+    fn on_letters(&self) -> bool {
+        self.pad && self.page == Page::Search && self.on_letters
+    }
+
+    fn type_char(&mut self, c: char) {
+        if self.typed.chars().count() < 40 && !(c == ' ' && (self.typed.is_empty() || self.typed.ends_with(' '))) {
+            self.typed.push(c);
+            self.look_up();
+        }
+    }
+
+    /// A press while the pad's letters have the D-pad. False: it means what it always does.
+    fn letters_key(&mut self, k: Key) -> bool {
+        let n = ui::LETTERS.len();
         match k {
-            Key::Toggle => return Some(crate::keys::toggle_name()),
+            Key::Left => self.letter = (self.letter + n - 1) % n,
+            Key::Right => self.letter = (self.letter + 1) % n,
+            Key::Enter => self.type_char(char::from(ui::LETTERS[self.letter])),
+            Key::Do('f') => self.type_char(' '),
+            Key::Do('s') => {
+                self.press_back();
+            }
+            // into the songs found
+            Key::Down | Key::Up if self.len() > 0 => {
+                self.on_letters = false;
+                self.selected = if k == Key::Down { 0 } else { self.len() - 1 };
+            }
+            Key::Down | Key::Up | Key::Roll(_) => {}
+            _ => return false,
+        }
+        true
+    }
+
+    fn press_back(&mut self) {
+        if self.typed.pop().is_some() {
+            self.look_up();
+        }
+    }
+
+    /// One key press while the menu is open. True: it closes the menu.
+    pub fn press(&mut self, k: Key, deck: &mut dyn Deck) -> bool {
+        if self.on_letters() && self.letters_key(k) {
+            return false;
+        }
+        match k {
+            Key::Toggle => return true,
+            // from the songs found up to the letters
+            Key::Up if self.pad && self.page == Page::Search && self.selected == 0 => self.on_letters = true,
             Key::Up => self.step(-1, true),
             Key::Down => self.step(1, true),
+            Key::Roll(by) => self.step(by, false),
             Key::PageUp => self.step(-8, false),
             Key::PageDown => self.step(8, false),
-            Key::Right | Key::Enter => self.choose(deck),
+            Key::Enter => self.choose(deck),
+            Key::Right => {}
+            // the arrow only goes back; it is too easily pressed once too often to close the menu
             Key::Left => {
-                if !self.back() {
-                    return Some("left arrow");
-                }
-            }
-            Key::Esc if self.page == Page::Search => {
                 self.back();
             }
-            Key::Esc => return Some("Esc"),
+            Key::Esc => return !self.back(),
             Key::Tab if self.page == Page::Search => {
                 self.back();
             }
@@ -623,38 +690,40 @@ impl Menu {
                 self.trail.push((self.page, self.selected));
                 self.typed.clear();
                 self.found = self.cat.search("");
+                (self.letter, self.on_letters) = (0, true);
                 self.show(Page::Search, 0, true);
             }
-            Key::Back => {
-                if self.typed.pop().is_some() {
-                    self.look_up();
-                }
-            }
-            Key::Char(c) if self.page == Page::Search => {
-                if self.typed.chars().count() < 40 && !(c == ' ' && (self.typed.is_empty() || self.typed.ends_with(' '))) {
-                    self.typed.push(c);
-                    self.look_up();
-                }
-            }
-            Key::Char('f') => self.favourite(),
-            Key::Char('q') => self.queue_key(),
-            Key::Char('n') => self.next_key(deck),
-            Key::Char('b') => self.back_key(deck),
-            Key::Char('x') => self.shuffle_key(),
-            Key::Char('r') => {
+            Key::Back => self.press_back(),
+            Key::Do('/') => return self.press(Key::Tab, deck),
+            // the square button
+            Key::Do('s') => self.queue_key(),
+            Key::Char(c) if self.page == Page::Search => self.type_char(c),
+            Key::Char(c) | Key::Do(c) => self.command(c, deck),
+        }
+        false
+    }
+
+    /// The one-letter commands.
+    fn command(&mut self, c: char, deck: &mut dyn Deck) {
+        match c {
+            'f' => self.favourite(),
+            'q' => self.queue_key(),
+            'n' => self.next_key(deck),
+            'b' => self.back_key(deck),
+            'x' => self.shuffle_key(),
+            'r' => {
                 self.player.repeat = !self.player.repeat;
                 let on = self.player.repeat;
                 self.notice(if on { "Repeating this song" } else { "Repeat off" });
             }
-            Key::Char(c @ (',' | '.')) => {
+            ',' | '.' => {
                 if let Some(h) = self.heard.filter(|h| h.len > 1.0) {
                     let to = (h.pos + if c == ',' { -10.0 } else { 10.0 }).clamp(0.0, h.len - 1.0);
                     deck.seek(h.station, to);
                 }
             }
-            Key::Char(_) => {}
+            _ => {}
         }
-        None
     }
 
     /// Everything that happens each frame. `keys` are the presses since the last one.
@@ -689,12 +758,12 @@ impl Menu {
             if !self.open {
                 if k == Key::Toggle {
                     if h.station == 0 {
-                        self.popup(Now { title: "Radio is off".into(), artist: "No station playing".into(), station: "".into(), initials: "\u{2013}".into(), accent: GREY, pos: 0.0, len: 0.0, fav: false });
+                        self.popup(Now { title: "Radio is off".into(), artist: "No station playing".into(), station: "".into(), initials: "\u{2013}".into(), accent: GREY, pos: 0.0, len: 0.0, fav: false, art: None, paused: false });
                     } else {
                         self.set_open(true, h.now);
                     }
                 }
-            } else if self.press(k, deck).is_some() {
+            } else if self.press(k, deck) {
                 self.set_open(false, h.now);
             }
         }
@@ -746,6 +815,8 @@ impl Menu {
             pos,
             len,
             fav: self.is_fav(s),
+            art: None,
+            paused: false,
         }
     }
 
@@ -783,7 +854,7 @@ impl Menu {
                     row(Lead::None, "Side of the screen", "", if s.right_side { "Right" } else { "Left" }.into(), GREY),
                     row(Lead::None, "Size", "", ["Small", "Normal", "Large"][s.size as usize].into(), GREY),
                     row(Lead::None, "Close by itself", "", ["After 20 seconds", "After a minute", "Never"][s.close as usize].into(), GREY),
-                    row(Lead::None, "Key names at the bottom", "", on(s.key_labels), GREY),
+                    row(Lead::None, "Button names at the bottom", "", on(s.key_labels), GREY),
                 ]
             }
             p => {
@@ -792,7 +863,8 @@ impl Menu {
                     Page::Station(g) if self.cat.groups[g].initials.as_ref() != "VI" => Some(self.cat.groups[g].accent),
                     _ => None,
                 };
-                self.list
+                self
+                    .list
                     .iter()
                     .map(|&n| {
                         let s = &self.cat.songs[n];
@@ -814,11 +886,24 @@ impl Menu {
         }
     }
 
+    /// The pad's buttons for the bottom line; ui.rs draws the signs.
+    fn pad_labels(&self) -> Vec<(&'static str, &'static str)> {
+        let v = match self.page {
+            Page::Home => vec![("cross", "open"), ("R1", "next"), ("R3", "shuffle"), ("pad", "search")],
+            Page::Settings => vec![("cross", "change"), ("circle", "back")],
+            Page::Search if self.on_letters => vec![("cross", "type"), ("square", "delete"), ("triangle", "space"), ("circle", "back")],
+            Page::Queue => vec![("cross", "play"), ("square", "remove"), ("R1", "next"), ("circle", "back")],
+            _ => vec![("cross", "play"), ("square", "queue"), ("triangle", "favourite"), ("R1", "next"), ("R3", "shuffle")],
+        };
+        if self.playstation { v } else { v.into_iter().map(|(k, what)| (xbox_sign(k), what)).collect() }
+    }
+
     /// The picture's contents for the overlay.
     pub fn publish(&mut self) -> View {
         let playing = self.playing();
-        if self.rows_for != Some((playing, self.version)) {
-            self.rows_for = Some((playing, self.version));
+        let now_for = Some((playing, self.version, self.pad, self.on_letters));
+        if self.rows_for != now_for {
+            self.rows_for = now_for;
             let count = self.list.len();
             self.view.playing = match self.page {
                 Page::Home => playing.and_then(|n| self.cat.home(n)).map(|g| g + TOP),
@@ -846,12 +931,14 @@ impl Menu {
             };
             self.view.dial = Arc::new(self.cat.groups.iter().map(|g| g.accent).collect());
             self.view.dial_playing = playing.and_then(|n| self.cat.home(n));
-            let song: &[_] = &[(">", "play"), ("F", "favourite"), ("Q", "queue"), ("X", "shuffle"), ("Tab", "search")];
+            let song: &[_] = &[("Enter", "play"), ("F", "favourite"), ("Q", "queue"), ("X", "shuffle"), ("Tab", "search")];
+            let last = if self.pad { self.pad_labels() } else { Vec::new() };
             self.view.keys = Arc::new(match self.page {
                 _ if !self.saved.key_labels => Vec::new(),
-                Page::Home => vec![(">", "open"), ("Tab", "search"), ("N", "next"), ("R", "repeat"), ("X", "shuffle")],
-                Page::Queue => vec![(">", "play"), ("Q", "remove"), ("N", "next"), ("<", "back")],
-                Page::Settings => vec![(">", "change"), ("<", "back")],
+                _ if self.pad => last,
+                Page::Home => vec![("Enter", "open"), ("Tab", "search"), ("N", "next"), ("R", "repeat"), ("X", "shuffle")],
+                Page::Queue => vec![("Enter", "play"), ("Q", "remove"), ("N", "next"), ("Esc", "back")],
+                Page::Settings => vec![("Enter", "change"), ("Esc", "back")],
                 Page::Search => vec![("Enter", "play"), ("Tab", "back")],
                 _ => song.to_vec(),
             });
@@ -865,6 +952,7 @@ impl Menu {
         v.dial_at = dial.or(v.dial_playing).unwrap_or(v.dial_at).min(v.dial.len().saturating_sub(1));
         v.open = self.open;
         v.selected = self.selected;
+        v.letter = (self.pad && self.page == Page::Search).then_some((self.letter, self.on_letters));
         v.search = (self.page == Page::Search).then(|| self.typed.as_str().into());
         v.repeat = self.player.repeat;
         v.shuffle = self.shuffle.is_some();
@@ -945,6 +1033,7 @@ pub fn tick() {
             read_station(s);
         }
     }
+    s.menu.pad = keys::with_pad();
     let mut pressed = keys::take();
     if crate::vise::menu_open() {
         // both menus use the arrows and Enter: they are VISE's while its menu is open
@@ -973,10 +1062,15 @@ pub fn tick() {
                 native(ENABLE_CONTROL_ACTION, &[0, u64::from(h), 1]);
             }
         }
+        if open {
+            s.menu.playstation = pad::is_playstation();
+            swallow::watch_messages();
+        }
         log(if open { "menu opened" } else { "menu closed" });
     }
-    swallow::set(match (open, s.menu.page) {
+    keys::set(match (open, s.menu.page) {
         (false, _) => 0,
+        (true, Page::Search) if s.menu.on_letters() => 3,
         (true, Page::Search) => 2,
         _ => 1,
     });

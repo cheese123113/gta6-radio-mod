@@ -5,3 +5,4 @@ older-builds/
 radio.log
 radio-settings.txt
 __pycache__/
+release/

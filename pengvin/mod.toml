@@ -1,0 +1,5 @@
+name = "Radio Menu"
+version = "16.1.1"
+description = "Spotify as an app on the phone and a station on the radio, through Spotifast, and a menu to pick any song: stations, favourites, a queue and search. Press U, or R1 and D-pad down, while a radio plays."
+library = "libradio_menu.so"
+enabled = false

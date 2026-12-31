@@ -5,13 +5,26 @@
 // ported from "worldsmith by worldsmithh" (GPL-3.0-or-later, https://github.com/worldsmithh/WorldSmithTrainerVI).
 // So this mod is GPL-3.0-or-later too.
 //
+// The menu is the one of the PengVIn version (../pengvin) without its Spotify part: keys, drawing and song logic are
+// the same files. What Windows needs is here: finding the game, the hooks (this file), the pad and the game's
+// keyboard (pad.rs), the launcher's keys (swallow.rs), reading keys (keyboard.rs) and showing the menu (window.rs).
+//
 // It does not touch WorldSmith's hook (PLAYER_PED_ID): it hooks GET_FRAME_COUNT instead, a command
 // scripts call every frame and WorldSmith never hooks. It only patches when the game build and the
 // exact bytes match, and never writes any file except radio.log and radio-settings.txt beside this DLL.
 
 mod catalog;
+mod input;
+mod keyboard;
+#[allow(dead_code)] // the radio wheel's buttons are for Spotify, which is only in the PengVIn version
+#[path = "../pengvin/src/keys.rs"]
 mod keys;
+#[path = "../pengvin/src/overlay.rs"]
 mod overlay;
+mod pad;
+#[allow(dead_code)] // covers
+#[path = "../pengvin/src/paint.rs"]
+mod paint;
 mod player;
 mod radio;
 mod songs;
@@ -19,8 +32,11 @@ mod store;
 mod swallow;
 #[cfg(test)]
 mod tests;
+#[allow(dead_code)] // icons and covers of the Spotify pages
+#[path = "../pengvin/src/ui.rs"]
 mod ui;
 mod vise;
+mod window;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -29,7 +45,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HINSTANCE;
-use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, ReadProcessMemory};
+use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, VirtualAlloc, VirtualProtect, VirtualQuery,
@@ -58,6 +74,17 @@ pub fn game_base() -> u64 {
 static OPEN: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// Never set here: the mod stays until the game closes. ../pengvin/src/overlay.rs looks at it.
+static STOP: AtomicBool = AtomicBool::new(false);
+use window::Overlay;
+
+/// The menu code has run just now: the game is not paused or loading.
+pub fn menu_runs() -> bool {
+    OPEN.load(Ordering::Relaxed) && LAST.lock().is_ok_and(|l| pad::lately(*l))
+}
+
+/// For PengVIn, where other mods get keys the same way.
+fn keep_keys(_menu: bool) {}
 
 pub fn log(text: &str) {
     let Some(path) = LOG.get() else { return };
@@ -85,6 +112,29 @@ pub fn read_bytes(at: u64, len: usize) -> Option<Vec<u8>> {
 pub fn read<T: Copy>(at: u64) -> Option<T> {
     let b = read_bytes(at, size_of::<T>())?;
     Some(unsafe { (b.as_ptr() as *const T).read_unaligned() })
+}
+
+pub fn read_u32(at: u64) -> Option<u32> {
+    read(at)
+}
+
+pub fn read_u64(at: u64) -> Option<u64> {
+    read(at)
+}
+
+/// Only for a station's next-song field, which takes any song's id.
+pub fn write_u32(at: u64, v: u32) -> bool {
+    let mut done = 0;
+    unsafe { WriteProcessMemory(GetCurrentProcess(), at as *const _, (&raw const v).cast(), 4, &mut done) != 0 && done == 4 }
+}
+
+/// Calls a function of the game, with up to four values. Only from the script thread, after `radio::check_game` or
+/// `is_game` looked at the code.
+pub fn call(rva: u64, args: &[u64]) -> Option<u64> {
+    let mut a = [0; 4];
+    a.get_mut(..args.len())?.copy_from_slice(args);
+    let f: unsafe extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(game_base() + rva) };
+    Some(unsafe { f(a[0], a[1], a[2], a[3]) })
 }
 
 // ---- find the game image ----
@@ -251,7 +301,7 @@ extern "system" fn on_tick() {
     });
     if due && std::panic::catch_unwind(radio::tick).is_err() {
         OPEN.store(false, Ordering::SeqCst);
-        swallow::set(0);
+        keys::set(0);
         radio::BLOCKING.store(false, Ordering::SeqCst);
         overlay::hide();
         log("error: the radio code panicked; switched off until the next game start");
@@ -295,6 +345,35 @@ fn alloc_near(target: u64) -> Option<u64> {
     None
 }
 
+/// Puts a call to `code` over the first `moved` bytes at `site`, all at once, if the code there is `expect`.
+fn place_call(site: u64, expect: &[u8], moved: usize, code: &[u8]) -> Result<(), String> {
+    let now = read_bytes(site, expect.len()).ok_or("cannot read the code")?;
+    if now != expect {
+        return Err(format!("different code there ({:02x?}): another mod, or changed by the launcher", &now[..8]));
+    }
+    // one write of 8 bytes is seen whole only inside a cache line
+    if !(5..=8).contains(&moved) || site % 64 > 56 {
+        return Err("does not fit".into());
+    }
+    let t = alloc_near(site).ok_or("no memory near it")?;
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), t as *mut u8, code.len()) };
+    let rel = i32::try_from(t as i64 - (site as i64 + 5)).map_err(|_| "too far away")?;
+    let mut b: [u8; 8] = expect[..8].try_into().unwrap();
+    b[0] = 0xe8;
+    b[1..5].copy_from_slice(&rel.to_le_bytes());
+    b[5..moved].fill(0x90);
+    let mut old = 0;
+    unsafe {
+        if VirtualProtect(site as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return Err("VirtualProtect failed".into());
+        }
+        std::arch::asm!("xchg [{at}], {new}", at = in(reg) site, new = inout(reg) u64::from_le_bytes(b) => _);
+        VirtualProtect(site as *const _, 8, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), site as *const _, 8);
+    }
+    Ok(())
+}
+
 fn hook(site: u64) -> Result<(), String> {
     let now = read::<[u8; 8]>(site).ok_or("cannot read the hook site")?;
     // another mod's jump is already here (e9 rel32): run first, then go where it goes
@@ -330,7 +409,7 @@ fn hook(site: u64) -> Result<(), String> {
 
 // ---- filters on the game's control checks ----
 // Scripts ask these many times every frame, so hooking them (1) runs the radio code every frame instead
-// of ~11 times a second and (2) lets the open menu answer "not pressed" for the D-pad actions it uses.
+// of ~11 times a second and (2) lets the open menu answer "not pressed" to all of them.
 const FILTERS: [(u64, &str); 4] = [
     (0x6A8D_A5B5_0C5D_E432, "IS_CONTROL_PRESSED"),
     (0xE224_B6D0_A7FB_E8EF, "IS_CONTROL_JUST_PRESSED"),
@@ -346,12 +425,13 @@ fn filtered(k: usize, ctx: *mut Ctx) {
     let o = FILTER_ORIG[k].load(Ordering::SeqCst);
     let f: unsafe extern "system" fn(*mut Ctx) = unsafe { std::mem::transmute(o) };
     unsafe { f(ctx) };
-    if !radio::BLOCKING.load(Ordering::Relaxed) {
+    // BLOCKING first: it costs nothing, and this is asked very often
+    if !radio::BLOCKING.load(Ordering::Relaxed) || keys::mode_now() == 0 {
         return;
     }
     unsafe {
         let c = &*ctx;
-        if c.argc >= 2 && !c.args.is_null() && !c.ret.is_null() && radio::blocks(*c.args.add(1) as u32) {
+        if !c.ret.is_null() {
             *c.ret = 0;
         }
     }
@@ -408,7 +488,7 @@ fn install_filter(k: usize, site: u64) -> Result<(), String> {
 }
 
 fn run() {
-    log("radio mod v12.3 loaded: waiting for the game");
+    log("radio mod 16.1.1 for Windows loaded: waiting for the game");
     let started = Instant::now();
     let base = loop {
         if let Some(b) = find_game() {
@@ -428,9 +508,11 @@ fn run() {
         Ok(()) => {
             OPEN.store(true, Ordering::SeqCst);
             std::thread::spawn(overlay::run);
-            std::thread::spawn(keys::run);
+            std::thread::spawn(window::run);
             log(&format!("ready: game at {base:#x}, {} commands bound, hooked GET_FRAME_COUNT", h.len()));
             log(&format!("  keys: {}", swallow::install()));
+            std::thread::spawn(keyboard::run);
+            log(&format!("  {}", pad::install(base)));
             log(&format!("  {}", radio::check_game()));
             for (name, id) in radio::NEEDED {
                 log(&format!("  {name}: {}", if h.contains_key(&id) { "bound" } else { "MISSING" }));

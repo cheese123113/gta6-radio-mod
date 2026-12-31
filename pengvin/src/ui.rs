@@ -1,9 +1,11 @@
-// Draws the radio menu and the now-playing pop-up into a 32-bit picture with GDI+ (processor only: no
-// Direct3D device is made inside the game). `View` is what to show, `Anim` is where the moving parts are.
-// Nothing here knows about the game or the window, so the tests can draw the menu to a picture file.
+// Draws the radio menu and the now-playing pop-up into a picture. `View` is what to show, `Anim` is where the
+// moving parts are. Nothing here knows about the game, so the tests can draw the menu to a picture file.
 
+use crate::paint::{Art, Canvas, Face, Painter, Side, on_canvas};
 use std::sync::Arc;
-use windows_sys::Win32::Graphics::GdiPlus::*;
+
+/// What the pad can type.
+pub const LETTERS: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 
 /// Sizes below are for a game window 1080 pixels high; everything is multiplied by the scale.
 pub const W: f32 = 460.0;
@@ -32,6 +34,16 @@ pub enum Lead {
     Queue,
     Clock,
     Gear,
+    Note,
+    Play,
+    Pause,
+    Next,
+    Back,
+    Shuffle,
+    Repeat,
+    Volume,
+    /// an album cover
+    Cover(Art),
     None,
 }
 
@@ -55,6 +67,8 @@ pub struct Now {
     pub pos: f32,
     pub len: f32,
     pub fav: bool,
+    pub art: Option<Art>,
+    pub paused: bool,
 }
 
 #[derive(Clone)]
@@ -72,6 +86,8 @@ pub struct View {
     pub empty: &'static str,
     /// the text typed in the search, while searching
     pub search: Option<Arc<str>>,
+    /// while searching with the pad: its letter, and whether the D-pad moves there
+    pub letter: Option<(usize, bool)>,
     pub now: Option<Now>,
     /// what to call it when no known song is on
     pub no_song: &'static str,
@@ -103,6 +119,7 @@ impl Default for View {
             playing: None,
             empty: "",
             search: None,
+            letter: None,
             now: None,
             no_song: "",
             dial: Arc::new(Vec::new()),
@@ -140,6 +157,10 @@ pub struct Anim {
     pub mark: f32,
     pub scroll: f32,
     pub needle: f32,
+    /// the letters: which is in the middle, how much they replace the dial, how much they have the D-pad
+    pub letter: f32,
+    pub letters: f32,
+    pub typing: f32,
     pub accent: [f32; 3],
     /// 0 = page just changed, 1 = settled
     pub slide: f32,
@@ -152,7 +173,7 @@ pub struct Anim {
 
 impl Default for Anim {
     fn default() -> Self {
-        Anim { time: 0.0, mark: 0.0, scroll: 0.0, needle: 0.0, accent: [1.0, 0.35, 0.55], slide: 1.0, forward: true, leaving: None, notice: 0.0, notice_text: "".into() }
+        Anim { time: 0.0, mark: 0.0, scroll: 0.0, needle: 0.0, letter: 0.0, letters: 0.0, typing: 0.0, accent: [1.0, 0.35, 0.55], slide: 1.0, forward: true, leaving: None, notice: 0.0, notice_text: "".into() }
     }
 }
 
@@ -175,13 +196,9 @@ pub fn join(c: [f32; 3]) -> Rgb {
     b(c[0]) << 16 | b(c[1]) << 8 | b(c[2])
 }
 
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     let (a, b) = (split(a), split(b));
     join([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t])
-}
-
-fn argb(c: Rgb, alpha: f32) -> u32 {
-    ((alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32) << 24 | (c & 0xff_ffff)
 }
 
 const INK: Rgb = 0x100d18;
@@ -190,217 +207,7 @@ const TEXT: Rgb = 0xf1edf7;
 const DIM: Rgb = 0xa79fb8;
 const LINE: Rgb = 0x3a3348;
 
-#[derive(Clone, Copy)]
-enum Face {
-    /// Bahnschrift: station names, headings, times
-    Dial,
-    Text,
-    Strong,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Side {
-    Left,
-    Middle,
-    Right,
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-struct Families {
-    dial: *mut GpFontFamily,
-    text: *mut GpFontFamily,
-    strong: *mut GpFontFamily,
-    /// left, middle, right; one line, cut with dots
-    formats: [*mut GpStringFormat; 3],
-}
-
-/// Holds the fonts. Make one per drawing thread and keep it; GDI+ itself is started by `start`.
-pub struct Painter {
-    f: Families,
-    fonts: std::cell::RefCell<Vec<((u8, u32), *mut GpFont)>>,
-    /// the empty panel in the last colour, so it is not drawn again for every picture
-    panel: std::cell::RefCell<((i32, i32, Rgb), Vec<u8>)>,
-}
-
-pub fn start() -> bool {
-    let input = GdiplusStartupInput { GdiplusVersion: 1, ..unsafe { std::mem::zeroed() } };
-    let mut token = 0usize;
-    unsafe { GdiplusStartup(&mut token, &input, std::ptr::null_mut()) == 0 }
-}
-
-impl Painter {
-    pub fn new() -> Option<Painter> {
-        let family = |names: &[&str]| {
-            names.iter().find_map(|n| {
-                let mut p = std::ptr::null_mut();
-                (unsafe { GdipCreateFontFamilyFromName(wide(n).as_ptr(), std::ptr::null_mut(), &mut p) } == 0 && !p.is_null()).then_some(p)
-            })
-        };
-        let f = Families {
-            dial: family(&["Bahnschrift", "Segoe UI Semibold", "Segoe UI", "Arial"])?,
-            text: family(&["Segoe UI", "Arial"])?,
-            strong: family(&["Segoe UI Semibold", "Segoe UI", "Arial"])?,
-            formats: [StringAlignmentNear, StringAlignmentCenter, StringAlignmentFar].map(|side| unsafe {
-                let (mut g, mut p) = (std::ptr::null_mut(), std::ptr::null_mut());
-                GdipStringFormatGetGenericTypographic(&mut g);
-                GdipCloneStringFormat(g, &mut p);
-                GdipSetStringFormatFlags(p, StringFormatFlagsNoWrap);
-                GdipSetStringFormatTrimming(p, StringTrimmingEllipsisCharacter);
-                GdipSetStringFormatAlign(p, side);
-                GdipSetStringFormatLineAlign(p, StringAlignmentCenter);
-                p
-            }),
-        };
-        Some(Painter { f, fonts: Default::default(), panel: Default::default() })
-    }
-
-    fn font(&self, face: Face, px: f32) -> *mut GpFont {
-        let key = (face as u8, (px * 8.0).round() as u32);
-        if let Some(p) = self.fonts.borrow().iter().find(|e| e.0 == key) {
-            return p.1;
-        }
-        let family = match face {
-            Face::Dial => self.f.dial,
-            Face::Text => self.f.text,
-            Face::Strong => self.f.strong,
-        };
-        let mut p = std::ptr::null_mut();
-        unsafe { GdipCreateFont(family, key.1 as f32 / 8.0, FontStyleRegular, UnitPixel, &mut p) };
-        self.fonts.borrow_mut().push((key, p));
-        p
-    }
-}
-
-impl Drop for Painter {
-    fn drop(&mut self) {
-        unsafe {
-            for (_, p) in self.fonts.borrow().iter() {
-                GdipDeleteFont(*p);
-            }
-            for p in self.f.formats {
-                GdipDeleteStringFormat(p);
-            }
-            for p in [self.f.dial, self.f.text, self.f.strong] {
-                GdipDeleteFontFamily(p);
-            }
-        }
-    }
-}
-
-/// One picture being drawn: `at` moves everything (used by the sliding pages), `s` is the scale.
-struct Canvas<'a> {
-    g: *mut GpGraphics,
-    p: &'a Painter,
-    s: f32,
-    dx: f32,
-    dy: f32,
-    alpha: f32,
-}
-
-const PICTURE_FORMAT: i32 = 0x000e_200b; // PixelFormat32bppPARGB
-
 impl Canvas<'_> {
-    fn x(&self, x: f32) -> f32 {
-        (x + self.dx) * self.s
-    }
-    fn y(&self, y: f32) -> f32 {
-        (y + self.dy) * self.s
-    }
-    fn round_path(&self, x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut GpPath {
-        let (x, y, w, h) = (self.x(x), self.y(y), w * self.s, h * self.s);
-        let d = (r * self.s * 2.0).min(w).min(h).max(0.1);
-        let mut p = std::ptr::null_mut();
-        unsafe {
-            GdipCreatePath(FillModeAlternate, &mut p);
-            GdipAddPathArc(p, x, y, d, d, 180.0, 90.0);
-            GdipAddPathArc(p, x + w - d, y, d, d, 270.0, 90.0);
-            GdipAddPathArc(p, x + w - d, y + h - d, d, d, 0.0, 90.0);
-            GdipAddPathArc(p, x, y + h - d, d, d, 90.0, 90.0);
-            GdipClosePathFigure(p);
-        }
-        p
-    }
-    fn fill(&self, path: *mut GpPath, c: Rgb, a: f32) {
-        unsafe {
-            let mut b = std::ptr::null_mut();
-            GdipCreateSolidFill(argb(c, a * self.alpha), &mut b);
-            GdipFillPath(self.g, b.cast(), path);
-            GdipDeleteBrush(b.cast());
-            GdipDeletePath(path);
-        }
-    }
-    /// Filled from `c1` to `c2` between two points.
-    #[allow(clippy::too_many_arguments)]
-    fn fill_fade(&self, path: *mut GpPath, from: (f32, f32), to: (f32, f32), c1: Rgb, a1: f32, c2: Rgb, a2: f32) {
-        unsafe {
-            let p1 = PointF { X: self.x(from.0), Y: self.y(from.1) };
-            let p2 = PointF { X: self.x(to.0), Y: self.y(to.1) };
-            let mut b = std::ptr::null_mut();
-            GdipCreateLineBrush(&p1, &p2, argb(c1, a1 * self.alpha), argb(c2, a2 * self.alpha), WrapModeTileFlipXY, &mut b);
-            GdipFillPath(self.g, b.cast(), path);
-            GdipDeleteBrush(b.cast());
-            GdipDeletePath(path);
-        }
-    }
-    fn rrect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb, a: f32) {
-        if w > 0.0 && h > 0.0 && a > 0.0 {
-            self.fill(self.round_path(x, y, w, h, r), c, a);
-        }
-    }
-    fn outline(&self, path: *mut GpPath, c: Rgb, a: f32, width: f32) {
-        unsafe {
-            let mut pen = std::ptr::null_mut();
-            GdipCreatePen1(argb(c, a * self.alpha), width * self.s, UnitPixel, &mut pen);
-            GdipSetPenStartCap(pen, LineCapRound);
-            GdipSetPenEndCap(pen, LineCapRound);
-            GdipDrawPath(self.g, pen, path);
-            GdipDeletePen(pen);
-            GdipDeletePath(path);
-        }
-    }
-    fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, c: Rgb, a: f32, width: f32) {
-        let mut p = std::ptr::null_mut();
-        unsafe {
-            GdipCreatePath(FillModeAlternate, &mut p);
-            GdipAddPathLine(p, self.x(x1), self.y(y1), self.x(x2), self.y(y2));
-        }
-        self.outline(p, c, a, width);
-    }
-    fn dot(&self, cx: f32, cy: f32, r: f32, c: Rgb, a: f32) {
-        unsafe {
-            let mut b = std::ptr::null_mut();
-            GdipCreateSolidFill(argb(c, a * self.alpha), &mut b);
-            GdipFillEllipse(self.g, b.cast(), self.x(cx - r), self.y(cy - r), 2.0 * r * self.s, 2.0 * r * self.s);
-            GdipDeleteBrush(b.cast());
-        }
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn text(&self, s: &str, x: f32, y: f32, w: f32, h: f32, face: Face, px: f32, side: Side, c: Rgb, a: f32) {
-        if s.is_empty() || w <= 0.0 || a <= 0.0 {
-            return;
-        }
-        let t = wide(s);
-        let r = RectF { X: self.x(x), Y: self.y(y), Width: w * self.s, Height: h * self.s };
-        unsafe {
-            let mut b = std::ptr::null_mut();
-            GdipCreateSolidFill(argb(c, a * self.alpha), &mut b);
-            GdipDrawString(self.g, t.as_ptr(), t.len() as i32 - 1, self.p.font(face, px * self.s), &r, self.p.f.formats[side as usize], b.cast());
-            GdipDeleteBrush(b.cast());
-        }
-    }
-    /// Width of a text, in unscaled units.
-    fn width(&self, s: &str, face: Face, px: f32) -> f32 {
-        let t = wide(s);
-        let r = RectF { X: 0.0, Y: 0.0, Width: 4000.0, Height: 400.0 };
-        let mut o = r;
-        let (mut a, mut b) = (0, 0);
-        unsafe { GdipMeasureString(self.g, t.as_ptr(), t.len() as i32 - 1, self.p.font(face, px * self.s), &r, self.p.f.formats[0], &mut o, &mut a, &mut b) };
-        o.Width / self.s
-    }
-
     /// The square tile with a station's initials.
     fn tile(&self, x: f32, y: f32, size: f32, initials: &str, accent: Rgb, a: f32) {
         let r = size * 0.24;
@@ -409,20 +216,8 @@ impl Canvas<'_> {
         self.text(initials, x, y + size * 0.02, size, size, Face::Dial, px, Side::Middle, WHITE, a);
     }
 
-    fn heart(&self, cx: f32, cy: f32, size: f32, c: Rgb, a: f32, filled: bool) {
-        let (x, y, u) = (self.x(cx), self.y(cy), size * self.s * 0.5);
-        let mut p = std::ptr::null_mut();
-        unsafe {
-            GdipCreatePath(FillModeAlternate, &mut p);
-            GdipAddPathBezier(p, x, y + u * 0.88, x - u * 1.45, y - u * 0.1, x - u * 0.72, y - u * 1.15, x, y - u * 0.38);
-            GdipAddPathBezier(p, x, y - u * 0.38, x + u * 0.72, y - u * 1.15, x + u * 1.45, y - u * 0.1, x, y + u * 0.88);
-            GdipClosePathFigure(p);
-        }
-        if filled { self.fill(p, c, a) } else { self.outline(p, c, a, 1.5) }
-    }
-
     /// Small moving bars next to the playing song.
-    fn bars(&self, x: f32, mid: f32, h: f32, time: f32, c: Rgb, a: f32) {
+    pub fn bars(&self, x: f32, mid: f32, h: f32, time: f32, c: Rgb, a: f32) {
         for k in 0..4 {
             let t = time * (5.1 + k as f32 * 1.35) + k as f32 * 1.9;
             let v = 0.32 + 0.68 * (0.5 + 0.5 * t.sin()) * (0.65 + 0.35 * (time * 2.3 + k as f32).cos().abs());
@@ -435,8 +230,15 @@ impl Canvas<'_> {
         if let Lead::Tile(t) = lead {
             return self.tile(x, y, size, t, accent, a);
         }
+        if let Lead::Cover(art) = lead {
+            return self.picture(&art.0.pixels, x, y, size, size * 0.18, a);
+        }
         self.rrect(x, y, size, size, size * 0.24, accent, 0.18 * a);
-        let (cx, cy) = (x + size / 2.0, y + size / 2.0);
+        self.glyph(lead, x + size / 2.0, y + size / 2.0, size, accent, a);
+    }
+
+    /// An icon about 16 wide; the heart and the clock follow `size`.
+    pub fn glyph(&self, lead: &Lead, cx: f32, cy: f32, size: f32, accent: Rgb, a: f32) {
         match lead {
             Lead::Heart => self.heart(cx, cy + 0.5, size * 0.5, accent, a, true),
             Lead::Queue => {
@@ -446,12 +248,7 @@ impl Canvas<'_> {
             }
             Lead::Clock => {
                 let r = size * 0.24;
-                let mut p = std::ptr::null_mut();
-                unsafe {
-                    GdipCreatePath(FillModeAlternate, &mut p);
-                    GdipAddPathArc(p, self.x(cx - r), self.y(cy - r), 2.0 * r * self.s, 2.0 * r * self.s, 0.0, 360.0);
-                }
-                self.outline(p, accent, a, 2.0);
+                self.outline(self.circle(cx, cy, r), accent, a, 2.0);
                 self.line(cx, cy, cx, cy - r * 0.55, accent, a, 2.0);
                 self.line(cx, cy, cx + r * 0.45, cy + r * 0.2, accent, a, 2.0);
             }
@@ -462,43 +259,71 @@ impl Canvas<'_> {
                     self.dot(cx + at, ly, 2.8, accent, a);
                 }
             }
+            Lead::Note => {
+                self.dot(cx - 4.2, cy + 5.6, 3.3, accent, a);
+                self.dot(cx + 5.0, cy + 3.6, 3.3, accent, a);
+                self.line(cx - 1.9, cy + 5.2, cx - 1.9, cy - 6.0, accent, a, 2.0);
+                self.line(cx + 7.3, cy + 3.2, cx + 7.3, cy - 8.0, accent, a, 2.0);
+                self.line(cx - 1.9, cy - 6.0, cx + 7.3, cy - 8.0, accent, a, 3.0);
+            }
+            Lead::Play => self.fill(self.polygon(&[(cx - 4.5, cy - 7.0), (cx + 7.5, cy), (cx - 4.5, cy + 7.0)]), accent, a),
+            Lead::Pause => {
+                self.rrect(cx - 6.0, cy - 7.0, 4.2, 14.0, 1.4, accent, a);
+                self.rrect(cx + 1.8, cy - 7.0, 4.2, 14.0, 1.4, accent, a);
+            }
+            Lead::Next | Lead::Back => {
+                let d = if *lead == Lead::Next { 1.0 } else { -1.0 };
+                self.fill(self.polygon(&[(cx - 6.5 * d, cy - 6.5), (cx + 4.0 * d, cy), (cx - 6.5 * d, cy + 6.5)]), accent, a);
+                self.rrect(cx + 5.4 * d - 1.4, cy - 6.5, 2.8, 13.0, 1.2, accent, a);
+            }
+            Lead::Shuffle => {
+                for d in [1.0, -1.0] {
+                    self.line(cx - 8.0, cy - 4.5 * d, cx - 4.0, cy - 4.5 * d, accent, a, 2.0);
+                    self.line(cx - 4.0, cy - 4.5 * d, cx + 3.0, cy + 4.5 * d, accent, a, 2.0);
+                    self.line(cx + 3.0, cy + 4.5 * d, cx + 7.0, cy + 4.5 * d, accent, a, 2.0);
+                    self.line(cx + 4.6, cy + 4.5 * d - 2.6, cx + 7.4, cy + 4.5 * d, accent, a, 2.0);
+                    self.line(cx + 4.6, cy + 4.5 * d + 2.6, cx + 7.4, cy + 4.5 * d, accent, a, 2.0);
+                }
+            }
+            Lead::Repeat => {
+                for d in [1.0, -1.0] {
+                    self.line(cx - 7.5 * d, cy + 1.0 * d, cx - 7.5 * d, cy - 4.5 * d, accent, a, 2.0);
+                    self.line(cx - 7.5 * d, cy - 4.5 * d, cx + 6.5 * d, cy - 4.5 * d, accent, a, 2.0);
+                    self.line(cx + 4.0 * d, cy - 7.2 * d, cx + 7.0 * d, cy - 4.5 * d, accent, a, 2.0);
+                    self.line(cx + 4.0 * d, cy - 1.8 * d, cx + 7.0 * d, cy - 4.5 * d, accent, a, 2.0);
+                }
+            }
+            Lead::Volume => {
+                self.fill(self.polygon(&[(cx - 8.0, cy - 2.6), (cx - 4.6, cy - 2.6), (cx - 0.4, cy - 6.6), (cx - 0.4, cy + 6.6), (cx - 4.6, cy + 2.6), (cx - 8.0, cy + 2.6)]), accent, a);
+                self.line(cx + 3.2, cy - 3.0, cx + 3.2, cy + 3.0, accent, a, 2.0);
+                self.line(cx + 6.8, cy - 5.6, cx + 6.8, cy + 5.6, accent, a, 2.0);
+            }
             _ => {}
         }
     }
 
-    fn clip(&self, x: f32, y: f32, w: f32, h: f32) {
-        unsafe { GdipSetClipRect(self.g, x * self.s, y * self.s, w * self.s, h * self.s, CombineModeReplace) };
+    /// The cover, or the station's tile.
+    fn face(&self, n: &Now, x: f32, y: f32, size: f32) {
+        match &n.art {
+            Some(art) => self.picture(&art.0.pixels, x, y, size, size * 0.15, 1.0),
+            None => self.tile(x, y, size, &n.initials, n.accent, 1.0),
+        }
     }
-    fn unclip(&self) {
-        unsafe { GdipResetClip(self.g) };
+
+    /// The moving bars, or two still ones while paused.
+    fn beat(&self, n: &Now, x: f32, mid: f32, h: f32, time: f32, c: Rgb, a: f32) {
+        if n.paused {
+            self.rrect(x + 4.0, mid - h / 2.0, 3.4, h, 1.4, c, a);
+            self.rrect(x + 10.4, mid - h / 2.0, 3.4, h, 1.4, c, a);
+        } else {
+            self.bars(x, mid, h, time, c, a);
+        }
     }
 }
 
-fn clock(s: f32) -> String {
+pub fn clock(s: f32) -> String {
     let s = s.max(0.0) as u32;
     format!("{}:{:02}", s / 60, s % 60)
-}
-
-/// Draws into `pixels` (premultiplied, top row first, `w` x `h`).
-fn on_canvas(p: &Painter, pixels: *mut u8, (w, h): (i32, i32), s: f32, clear: bool, draw: impl FnOnce(&mut Canvas)) {
-    unsafe {
-        let mut bmp = std::ptr::null_mut();
-        if GdipCreateBitmapFromScan0(w, h, w * 4, PICTURE_FORMAT, pixels, &mut bmp) != 0 {
-            return;
-        }
-        let mut g = std::ptr::null_mut();
-        if GdipGetImageGraphicsContext(bmp.cast(), &mut g) == 0 {
-            GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-            GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-            GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
-            if clear {
-                GdipGraphicsClear(g, 0);
-            }
-            draw(&mut Canvas { g, p, s, dx: EDGE, dy: EDGE, alpha: 1.0 });
-            GdipDeleteGraphics(g);
-        }
-        GdipDisposeImage(bmp.cast());
-    }
 }
 
 pub fn menu_size(s: f32) -> (i32, i32) {
@@ -520,7 +345,7 @@ fn backdrop(c: &Canvas, w: f32, h: f32, r: f32, accent: Rgb) {
     c.outline(c.round_path(0.5, 0.5, w - 1.0, h - 1.0, r - 0.5), WHITE, 0.09, 1.0);
 }
 
-pub fn draw_menu(p: &Painter, pixels: *mut u8, s: f32, v: &View, a: &Anim) {
+pub fn draw_menu(p: &Painter, pixels: &mut [u8], s: f32, v: &View, a: &Anim) {
     let (w, h) = menu_size(s);
     let accent = join(a.accent);
     let len = (w * h * 4) as usize;
@@ -529,13 +354,21 @@ pub fn draw_menu(p: &Painter, pixels: *mut u8, s: f32, v: &View, a: &Anim) {
         if panel.0 != (w, h, accent) || panel.1.len() != len {
             panel.0 = (w, h, accent);
             panel.1.resize(len, 0);
-            on_canvas(p, panel.1.as_mut_ptr(), (w, h), s, true, |c| backdrop(c, W, H, 20.0, accent));
+            on_canvas(p, &mut panel.1, (w, h), s, true, |c| backdrop(c, W, H, 20.0, accent));
         }
-        unsafe { std::ptr::copy_nonoverlapping(panel.1.as_ptr(), pixels, len) };
+        pixels.copy_from_slice(&panel.1);
     }
     on_canvas(p, pixels, (w, h), s, false, |c| {
         now_card(c, v, a, accent);
-        dial(c, v, a);
+        if a.letters < 1.0 {
+            c.alpha = 1.0 - a.letters;
+            dial(c, v, a);
+        }
+        if a.letters > 0.0 {
+            c.alpha = a.letters;
+            letters(c, v, a);
+        }
+        c.alpha = 1.0;
         page(c, v, a);
         footer(c, v, a);
     });
@@ -548,7 +381,7 @@ fn now_card(c: &Canvas, v: &View, a: &Anim, accent: Rgb) {
     let tw = W - PAD - tx;
     match &v.now {
         Some(n) => {
-            c.tile(x, y, size, &n.initials, n.accent, 1.0);
+            c.face(n, x, y, size);
             let heart = if n.fav { 26.0 } else { 0.0 };
             c.text(&n.title, tx, y - 2.0, tw - heart, 28.0, Face::Strong, 20.0, Side::Left, WHITE, 1.0);
             if n.fav {
@@ -556,7 +389,7 @@ fn now_card(c: &Canvas, v: &View, a: &Anim, accent: Rgb) {
             }
             c.text(&n.artist, tx, y + 24.0, tw, 20.0, Face::Text, 14.0, Side::Left, TEXT, 0.86);
             c.text(&n.station, tx, y + 43.0, tw - 30.0, 19.0, Face::Dial, 13.0, Side::Left, mix(accent, WHITE, 0.45), 1.0);
-            c.bars(W - PAD - 17.0, y + 53.0, 14.0, a.time, mix(accent, WHITE, 0.35), 0.95);
+            c.beat(n, W - PAD - 17.0, y + 53.0, 14.0, a.time, mix(accent, WHITE, 0.35), 0.95);
         }
         None => {
             c.rrect(x, y, size, size, 15.0, WHITE, 0.07);
@@ -627,6 +460,27 @@ fn dial(c: &Canvas, v: &View, a: &Anim) {
     c.line(x, y0 - 3.0, x, y0 + h + 2.0, WHITE, 1.0, 2.2);
 }
 
+/// The pad's letters turn like the tuner: the one in the middle is typed.
+fn letters(c: &mut Canvas, v: &View, a: &Anim) {
+    let n = LETTERS.len() as f32;
+    let (mid, y, step, base) = (W / 2.0, CARD_H + 3.0, 31.0, c.alpha);
+    let live = 0.4 + 0.6 * a.typing;
+    c.rrect(mid - 17.0, y, 34.0, 34.0, 10.0, v.accent, (0.22 + 0.5 * a.typing) * base);
+    for (k, l) in LETTERS.iter().enumerate() {
+        // the short way round
+        let off = (k as f32 - a.letter + n / 2.0).rem_euclid(n) - n / 2.0;
+        let far = off.abs();
+        if far > 6.6 {
+            continue;
+        }
+        let near = (1.0 - far).clamp(0.0, 1.0);
+        c.alpha = base * live * (1.0 - (far / 6.8).powi(2)).clamp(0.0, 1.0);
+        let sign = char::from(l.to_ascii_uppercase()).to_string();
+        c.text(&sign, mid + off * step - 16.0, y, 32.0, 34.0, Face::Dial, 15.0 + 6.0 * near, Side::Middle, mix(DIM, WHITE, near), 1.0);
+    }
+    c.alpha = base;
+}
+
 fn page(c: &mut Canvas, v: &View, a: &Anim) {
     let t = a.slide.clamp(0.0, 1.0);
     let way = if a.forward { 1.0 } else { -1.0 };
@@ -640,7 +494,7 @@ fn page(c: &mut Canvas, v: &View, a: &Anim) {
         c.alpha = (1.0 - t * 1.6).clamp(0.0, 1.0);
         if c.alpha > 0.0 {
             heading(c, &l.title, &l.sub, l.accent, None, a.time);
-            rows(c, &l.rows, l.playing, l.scroll, l.mark, a.time);
+            rows(c, &l.rows, l.playing, l.scroll, l.mark, 1.0, a.time);
         }
     }
     c.dx = dx + way * 60.0 * (1.0 - t);
@@ -649,7 +503,8 @@ fn page(c: &mut Canvas, v: &View, a: &Anim) {
     if v.rows.is_empty() {
         c.text(v.empty, PAD, LIST_Y + LIST_H * 0.5 - 40.0, W - 2.0 * PAD, 24.0, Face::Text, 15.0, Side::Middle, DIM, 1.0);
     }
-    rows(c, &v.rows, v.playing, a.scroll, a.mark, a.time);
+    // nothing in the list is chosen while the pad's letters are used
+    rows(c, &v.rows, v.playing, a.scroll, a.mark, 1.0 - a.typing, a.time);
     c.dx = dx;
     c.alpha = 1.0;
     c.unclip();
@@ -662,12 +517,7 @@ fn heading(c: &Canvas, title: &str, sub: &str, accent: Rgb, search: Option<&str>
         // a lens and the typed text
         c.rrect(PAD - 6.0, y, W - 2.0 * PAD + 12.0, 34.0, 11.0, WHITE, 0.08);
         let (lx, ly) = (PAD + 11.0, y + 16.0);
-        let mut p = std::ptr::null_mut();
-        unsafe {
-            GdipCreatePath(FillModeAlternate, &mut p);
-            GdipAddPathArc(p, c.x(lx - 5.0), c.y(ly - 5.0), 10.0 * c.s, 10.0 * c.s, 0.0, 360.0);
-        }
-        c.outline(p, accent, 1.0, 2.0);
+        c.outline(c.circle(lx, ly, 5.0), accent, 1.0, 2.0);
         c.line(lx + 4.2, ly + 4.2, lx + 8.0, ly + 8.0, accent, 1.0, 2.0);
         let tx = PAD + 28.0;
         let room = W - PAD - tx - right - 12.0;
@@ -686,7 +536,7 @@ fn heading(c: &Canvas, title: &str, sub: &str, accent: Rgb, search: Option<&str>
     c.text(sub, W - PAD - right, y + 2.0, right, 34.0, Face::Dial, 13.0, Side::Right, DIM, 1.0);
 }
 
-fn rows(c: &mut Canvas, list: &[Row], playing: Option<usize>, scroll: f32, mark: f32, time: f32) {
+fn rows(c: &mut Canvas, list: &[Row], playing: Option<usize>, scroll: f32, mark: f32, lit: f32, time: f32) {
     if list.is_empty() {
         return;
     }
@@ -695,8 +545,8 @@ fn rows(c: &mut Canvas, list: &[Row], playing: Option<usize>, scroll: f32, mark:
     // the highlight glides between rows
     let my = top + (mark - scroll) * ROW_H;
     let near = &list[(mark.round().max(0.0) as usize).min(list.len() - 1)];
-    c.fill_fade(c.round_path(10.0, my + 1.0, W - 20.0, ROW_H - 2.0, 12.0), (10.0, 0.0), (W - 10.0, 0.0), near.accent, 0.42, near.accent, 0.10);
-    c.rrect(10.0, my + 12.0, 3.5, ROW_H - 24.0, 1.75, mix(near.accent, WHITE, 0.35), 1.0);
+    c.fill_fade(c.round_path(10.0, my + 1.0, W - 20.0, ROW_H - 2.0, 12.0), (10.0, 0.0), (W - 10.0, 0.0), near.accent, 0.42 * lit, near.accent, 0.10 * lit);
+    c.rrect(10.0, my + 12.0, 3.5, ROW_H - 24.0, 1.75, mix(near.accent, WHITE, 0.35), lit);
     let first = scroll.floor().max(0.0) as usize;
     for (k, r) in list.iter().enumerate().skip(first).take(visible_rows().ceil() as usize + 1) {
         let y = top + (k as f32 - scroll) * ROW_H;
@@ -706,7 +556,7 @@ fn rows(c: &mut Canvas, list: &[Row], playing: Option<usize>, scroll: f32, mark:
         if c.alpha <= 0.01 {
             continue;
         }
-        let hot = (1.0 - (mark - k as f32).abs()).clamp(0.0, 1.0);
+        let hot = (1.0 - (mark - k as f32).abs()).clamp(0.0, 1.0) * lit;
         let mut x = PAD + 4.0;
         if r.lead != Lead::None {
             c.lead_icon(&r.lead, x, y + 8.0, 32.0, r.accent, 1.0);
@@ -755,24 +605,46 @@ fn footer(c: &mut Canvas, v: &View, a: &Anim) {
     if n < 1.0 {
         c.alpha = 1.0 - n;
         let gap = 11.0;
-        let sizes: Vec<(f32, f32)> = v.keys.iter().map(|(k, l)| ((c.width(k, Face::Dial, 11.0) + 9.0).max(18.0), c.width(l, Face::Text, 12.0) + 2.0)).collect();
+        let wide = |k: &str| match k {
+            "cross" | "circle" | "square" | "triangle" | "xbox A" | "xbox B" | "xbox X" | "xbox Y" => 18.0,
+            "pad" | "xbox view" => 24.0,
+            k => (c.width(k, Face::Dial, 11.0) + 9.0).max(18.0),
+        };
+        let sizes: Vec<(f32, f32)> = v.keys.iter().map(|(k, l)| (wide(k), c.width(l, Face::Text, 12.0) + 2.0)).collect();
         let total: f32 = sizes.iter().map(|(a, b)| a + 5.0 + b).sum::<f32>() + gap * (sizes.len().max(1) - 1) as f32;
         let mut x = (W - total) / 2.0;
         for ((k, l), (kw, lw)) in v.keys.iter().zip(sizes) {
-            c.rrect(x, y + 9.5, kw, 18.0, 5.0, WHITE, 0.11);
+            let (mx, my) = (x + kw / 2.0, y + 18.5);
+            // Xbox's four are round and coloured (Windows version)
+            let xbox = match *k {
+                "xbox A" => Some(0x6cc24a),
+                "xbox B" => Some(0xf0584f),
+                "xbox X" => Some(0x4ea3f5),
+                "xbox Y" => Some(0xf6c12e),
+                _ => None,
+            };
+            if let Some(colour) = xbox {
+                c.fill(c.circle(mx, my, 9.0), colour, 1.0);
+                c.text(&k[5..], x, y + 9.6, kw, 18.0, Face::Strong, 12.5, Side::Middle, 0x14121c, 1.0);
+            } else {
+                c.rrect(x, y + 9.5, kw, 18.0, 5.0, WHITE, 0.11);
+            }
             match *k {
-                "<" | ">" => {
-                    let d = if *k == "<" { -1.0 } else { 1.0 };
-                    let (mx, my) = (x + kw / 2.0, y + 18.5);
-                    let mut p = std::ptr::null_mut();
-                    unsafe {
-                        GdipCreatePath(FillModeAlternate, &mut p);
-                        GdipAddPathLine(p, c.x(mx - 3.0 * d), c.y(my - 4.5), c.x(mx + 4.0 * d), c.y(my));
-                        GdipAddPathLine(p, c.x(mx + 4.0 * d), c.y(my), c.x(mx - 3.0 * d), c.y(my + 4.5));
-                        GdipClosePathFigure(p);
-                    }
-                    c.fill(p, TEXT, 0.95);
+                "cross" => {
+                    c.line(mx - 3.6, my - 3.6, mx + 3.6, my + 3.6, 0x9db8ff, 1.0, 1.8);
+                    c.line(mx + 3.6, my - 3.6, mx - 3.6, my + 3.6, 0x9db8ff, 1.0, 1.8);
                 }
+                "circle" => c.outline(c.circle(mx, my, 4.4), 0xff8a93, 1.0, 1.8),
+                "square" => c.outline(c.polygon(&[(mx - 4.0, my - 4.0), (mx + 4.0, my - 4.0), (mx + 4.0, my + 4.0), (mx - 4.0, my + 4.0)]), 0xf3a0dc, 1.0, 1.8),
+                "triangle" => c.outline(c.polygon(&[(mx, my - 5.0), (mx + 5.0, my + 3.6), (mx - 5.0, my + 3.6)]), 0x7fe0c0, 1.0, 1.8),
+                _ if xbox.is_some() => {}
+                // two windows, one behind the other
+                "xbox view" => {
+                    c.outline(c.round_path(mx - 6.0, my - 5.0, 8.5, 6.5, 1.5), TEXT, 0.95, 1.5);
+                    c.outline(c.round_path(mx - 2.5, my - 1.5, 8.5, 6.5, 1.5), TEXT, 0.95, 1.5);
+                }
+                // the touchpad
+                "pad" => c.outline(c.round_path(mx - 7.5, my - 4.5, 15.0, 9.0, 2.5), TEXT, 0.95, 1.6),
                 k => c.text(k, x, y + 10.0, kw, 18.0, Face::Dial, 11.0, Side::Middle, TEXT, 0.95),
             }
             x += kw + 5.0;
@@ -787,17 +659,17 @@ fn footer(c: &mut Canvas, v: &View, a: &Anim) {
     c.alpha = 1.0;
 }
 
-pub fn draw_popup(p: &Painter, pixels: *mut u8, s: f32, n: &Now, time: f32) {
+pub fn draw_popup(p: &Painter, pixels: &mut [u8], s: f32, n: &Now, time: f32) {
     let (w, h) = popup_size(s);
     on_canvas(p, pixels, (w, h), s, true, |c| {
         backdrop(c, POP_W, POP_H, 18.0, n.accent);
         let size = 60.0;
-        c.tile(14.0, 14.0, size, &n.initials, n.accent, 1.0);
+        c.face(n, 14.0, 14.0, size);
         let x = 14.0 + size + 15.0;
         let w = POP_W - x - 18.0;
         c.text(&n.title, x, 12.0, w, 25.0, Face::Strong, 17.5, Side::Left, WHITE, 1.0);
         c.text(&n.artist, x, 35.0, w, 19.0, Face::Text, 13.5, Side::Left, TEXT, 0.86);
         c.text(&n.station, x, 54.0, w - 28.0, 18.0, Face::Dial, 12.5, Side::Left, mix(n.accent, WHITE, 0.45), 1.0);
-        c.bars(POP_W - 35.0, 63.0, 14.0, time, mix(n.accent, WHITE, 0.35), 1.0);
+        c.beat(n, POP_W - 35.0, 63.0, 14.0, time, mix(n.accent, WHITE, 0.35), 1.0);
     });
 }
